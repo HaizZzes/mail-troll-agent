@@ -1,0 +1,5 @@
+.env
+processed.json
+agent_log.csv
+__pycache__/
+*.pyc
