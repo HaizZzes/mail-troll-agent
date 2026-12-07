@@ -2,7 +2,7 @@
 """Агент: читает входящие, находит легальную рекламу и готовит ироничные ответы.
 Режимы MODE: draft (по умолчанию, сохраняет черновик в IMAP), preview (только лог), send (отправка по SMTP).
 """
-import os, re, json, time, imaplib, smtplib, email, logging, csv
+import os, re, json, time, base64, html, imaplib, smtplib, email, logging, csv
 from email.message import EmailMessage
 from email.header import decode_header, make_header
 from email.utils import parseaddr, formatdate, make_msgid
@@ -15,7 +15,7 @@ SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
 USER = os.environ["MAIL_USER"]
 PASSWORD = os.environ["MAIL_APP_PASSWORD"]
 MODE = os.getenv("MODE", "draft")
-DRAFTS_FOLDER = os.getenv("DRAFTS_FOLDER", "Drafts")
+DRAFTS_FOLDER = os.getenv("DRAFTS_FOLDER", "")
 MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
 DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "5"))
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "300"))
@@ -26,7 +26,9 @@ client = OpenAI(api_key=os.environ["LLM_API_KEY"], base_url=os.getenv("LLM_BASE_
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
 BLOCK_SENDER = re.compile(r"(no-?reply|noreply|donotreply|mailer-daemon|postmaster)", re.I)
-BLOCK_TOPIC = re.compile(r"(банк|налог|суд|госуслуг|фнс|пристав|штраф|счет|счёт|оплат|договор|иск|повестк|пароль|код подтвержден)", re.I)
+BLOCK_TOPIC = re.compile(
+    r"\b(?:банк|налог|судеб|суд(?:а|у|ом|е|ы|ов)?\b|госуслуг|фнс|пристав|штраф|счет|счёт|оплат|договор|"
+    r"иск(?:а|у|ом|е|и|ов)?\b|повестк|пароль|код подтвержден)", re.I)
 
 CLASSIFY_PROMPT = """Классифицируй письмо. Верни JSON: {"category": "personal|legit_ad|phishing|official|other", "reason": "..."}.
 legit_ad: массовая реклама или навязчивое предложение от реальной компании.
@@ -48,13 +50,53 @@ def save_state(s):
 def dec(v):
     return str(make_header(decode_header(v or "")))
 
+def imap_utf7(s):
+    out, buf = [], ""
+    def flush():
+        nonlocal buf
+        if buf:
+            b = base64.b64encode(buf.encode("utf-16-be")).decode().rstrip("=").replace("/", ",")
+            out.append("&" + b + "-")
+            buf = ""
+    for ch in s:
+        if 0x20 <= ord(ch) <= 0x7e:
+            flush()
+            out.append("&-" if ch == "&" else ch)
+        else:
+            buf += ch
+    flush()
+    return "".join(out)
+
+def find_drafts(imap):
+    if DRAFTS_FOLDER:
+        return imap_utf7(DRAFTS_FOLDER)
+    _, lines = imap.list()
+    for raw in lines or []:
+        s = raw.decode("utf-8", "ignore") if isinstance(raw, bytes) else str(raw)
+        m = re.match(r'\((?P<fl>[^)]*)\) (?:"[^"]*"|NIL) (?P<n>.+)$', s)
+        if m and "\\Drafts" in m.group("fl"):
+            return m.group("n").strip().strip('"')
+    return "Drafts"
+
+def strip_html(h):
+    h = re.sub(r"(?is)<(script|style).*?</\1>", " ", h)
+    h = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>", "\n", h)
+    h = re.sub(r"<[^>]+>", " ", h)
+    return re.sub(r"[ \t]+", " ", html.unescape(h)).strip()
+
+def part_text(p):
+    raw = p.get_payload(decode=True)
+    return raw.decode(p.get_content_charset() or "utf-8", "ignore") if raw else ""
+
 def body_text(msg):
-    if msg.is_multipart():
-        for p in msg.walk():
-            if p.get_content_type() == "text/plain":
-                return p.get_payload(decode=True).decode(p.get_content_charset() or "utf-8", "ignore")
-        return ""
-    return msg.get_payload(decode=True).decode(msg.get_content_charset() or "utf-8", "ignore")
+    parts = list(msg.walk()) if msg.is_multipart() else [msg]
+    for p in parts:
+        if p.get_content_type() == "text/plain" and part_text(p).strip():
+            return part_text(p)
+    for p in parts:
+        if p.get_content_type() == "text/html":
+            return strip_html(part_text(p))
+    return ""
 
 def llm(system, user, json_mode=False):
     kw = {"response_format": {"type": "json_object"}} if json_mode else {}
@@ -87,6 +129,7 @@ def process():
     imap = imaplib.IMAP4_SSL(IMAP_HOST)
     imap.login(USER, PASSWORD)
     imap.select("INBOX")
+    drafts = find_drafts(imap) if MODE == "draft" else None
     _, data = imap.search(None, "UNSEEN")
     for num in data[0].split():
         _, d = imap.fetch(num, "(BODY.PEEK[])")
@@ -94,16 +137,17 @@ def process():
         mid = msg["Message-ID"] or num.decode()
         if mid in st["done"]:
             continue
-        st["done"].append(mid)
         sender = parseaddr(msg["From"])[1]
         subject = dec(msg["Subject"])
         text = body_text(msg)
         if sender.lower() == USER.lower() or BLOCK_SENDER.search(sender) or BLOCK_TOPIC.search(subject):
+            st["done"].append(mid)
             log([datetime.now(), sender, subject, "blocked", "skip", ""]); continue
         try:
             res = json.loads(llm(CLASSIFY_PROMPT, f"От: {sender}\nТема: {subject}\n\n{text}", True))
         except Exception as e:
-            logging.warning("classify error %s", e); continue
+            logging.warning("classify error, retry next cycle: %s", e); continue
+        st["done"].append(mid)
         cat = res.get("category", "other")
         if cat != "legit_ad":
             log([datetime.now(), sender, subject, cat, "skip", ""]); continue
@@ -117,7 +161,7 @@ def process():
             with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT) as s:
                 s.login(USER, PASSWORD); s.send_message(out)
         elif MODE == "draft":
-            imap.append(DRAFTS_FOLDER, "\\Draft", imaplib.Time2Internaldate(time.time()), out.as_bytes())
+            imap.append('"%s"' % drafts, "\\Draft", imaplib.Time2Internaldate(time.time()), out.as_bytes())
         st["count"] += 1
         log([datetime.now(), sender, subject, cat, MODE, reply])
         logging.info("%s -> %s", MODE, sender)
